@@ -22,6 +22,8 @@ final class WP_Github_Updater {
 	private const CACHE_PREFIX  = 'wpghu_release2_';
 	private const CACHE_TTL     = HOUR_IN_SECONDS;
 	private const ERROR_TTL     = 30 * MINUTE_IN_SECONDS;
+	private const KNOWN_OPTION  = 'wpghu_known_releases';
+	private const REFRESH_HOOK  = 'wpghu_refresh_releases';
 	private const API_RELEASE   = 'https://api.github.com/repos/%s/releases/latest';
 	private const RELEASE_PAGE  = 'https://github.com/%s/releases/tag/%s';
 	private const LATEST_PAGE   = 'https://github.com/%s/releases/latest';
@@ -50,6 +52,59 @@ final class WP_Github_Updater {
 
 		/** @see https://developer.wordpress.org/reference/hooks/upgrader_process_complete/ */
 		add_action( 'upgrader_process_complete', array( self::class, 'flush_cache' ) );
+
+		// The releases are fetched in WP-Cron only; a page never waits for GitHub (one request per plugin took 15 s on a shared host).
+		add_action( self::REFRESH_HOOK, array( self::class, 'refresh_all' ) );
+		add_action( 'init', array( self::class, 'schedule_refresh' ) );
+	}
+
+	/**
+	 * Keep an hourly refresh in WP-Cron.
+	 */
+	public static function schedule_refresh(): void {
+		if ( false === wp_next_scheduled( self::REFRESH_HOOK ) ) {
+			wp_schedule_event( time() + MINUTE_IN_SECONDS, 'hourly', self::REFRESH_HOOK );
+		}
+	}
+
+	/**
+	 * Remove the refresh events (plugin deactivated).
+	 */
+	public static function unschedule(): void {
+		wp_clear_scheduled_hook( self::REFRESH_HOOK );
+		wp_clear_scheduled_hook( self::REFRESH_HOOK, array( 'now' ) );
+	}
+
+	/**
+	 * WP-Cron: fetch every release whose cache has run out.
+	 */
+	public static function refresh_all(): void {
+		foreach ( self::managed_plugins() as $plugin ) {
+			self::latest_release( $plugin['repo'] );
+		}
+	}
+
+	/**
+	 * The release known for a repository without asking GitHub: the cache, else the last one ever fetched.
+	 * A run-out cache asks WP-Cron for a refresh.
+	 *
+	 * @param string $repo owner/repo.
+	 * @return array{version: string, tag: string, package: string, url: string, body: string, published: string}|null
+	 */
+	public static function known_release( string $repo ): ?array {
+		$cached = get_site_transient( self::CACHE_PREFIX . md5( $repo ) );
+
+		if ( is_array( $cached ) ) {
+			return array() === $cached ? null : $cached;
+		}
+
+		if ( false === wp_next_scheduled( self::REFRESH_HOOK, array( 'now' ) ) ) {
+			wp_schedule_single_event( time(), self::REFRESH_HOOK, array( 'now' ) );
+		}
+
+		$known = get_site_option( self::KNOWN_OPTION, array() );
+
+		return is_array( $known ) && is_array( $known[ $repo ] ?? null ) ? $known[ $repo ] : null;
 	}
 
 	/**
@@ -136,6 +191,11 @@ final class WP_Github_Updater {
 		}
 
 		set_site_transient( $key, $release, self::CACHE_TTL );
+
+		$known          = get_site_option( self::KNOWN_OPTION, array() );
+		$known          = is_array( $known ) ? $known : array();
+		$known[ $repo ] = $release;
+		update_site_option( self::KNOWN_OPTION, $known );
 
 		return $release;
 	}
@@ -289,8 +349,11 @@ final class WP_Github_Updater {
 		$fresh  = ! $forced && isset( $_GET['force-check'] );
 		$forced = $forced || $fresh;
 
+		// Only core's own check in WP-Cron and the "Check again" link ask GitHub; any other read uses what is known.
+		$online = $fresh || wp_doing_cron();
+
 		foreach ( self::managed_plugins() as $file => $plugin ) {
-			$release = self::latest_release( $plugin['repo'], $fresh );
+			$release = $online ? self::latest_release( $plugin['repo'], $fresh ) : self::known_release( $plugin['repo'] );
 			if ( null === $release || '' === $release['package'] ) {
 				continue;
 			}
